@@ -9,7 +9,8 @@
 //! at startup instead of on first request.
 //!
 //! The other Macs' stores are served at `/_peer/<host>` (src/peer.rs), from
-//! `NIXCACHE_PEERS` (`name=ip:port`, space- or comma-separated).
+//! `NIXCACHE_PEERS` (`name=ip:port|ip:port…`, space- or comma-separated; a
+//! peer's paths are asked in order).
 
 mod index;
 mod peer;
