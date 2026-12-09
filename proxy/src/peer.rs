@@ -6,10 +6,13 @@
 //! the substituters before building anything. So it asks here, at
 //! `/_peer/<host>`, and this answers within `timeout` either way.
 //!
-//! A peer that times out or errors is skipped for `backoff`: its narinfo
-//! queries get a 404 at once, without dialing. A 404 is cached by Nix for an
-//! hour (`narinfo-cache-negative-ttl`), so a path asked for while its peer was
-//! away is built rather than copied until then; never worse than no peer.
+//! A peer can be reachable more than one way (the Thunderbolt cable, then an
+//! airshell forward): its paths are tried in order, and each is skipped on its
+//! own. A path that times out or errors is skipped for `backoff` and the next
+//! one is asked, within the same request; a peer whose paths are all skipped
+//! gets 404s at once, without dialing. A 404 is cached by Nix for
+//! `narinfo-cache-negative-ttl`, so a path asked for while its peer was away is
+//! built rather than copied until then; never worse than no peer.
 //! `nix-cache-info` is answered here, so Nix never sees the cache fail to open.
 
 use std::collections::BTreeMap;
@@ -33,12 +36,18 @@ pub(crate) struct Peers {
     backoff: Duration,
 }
 
+/// One peer: its paths, fastest first.
 struct Peer {
+    paths: Vec<Link>,
+}
+
+/// One way to reach a peer's harmonia.
+struct Link {
     base: String,
     down_until: Mutex<Option<Instant>>,
 }
 
-impl Peer {
+impl Link {
     fn down_for(&self) -> Option<Duration> {
         let until = (*self.down_until.lock().unwrap())?;
         until.checked_duration_since(Instant::now())
@@ -76,21 +85,29 @@ fn valid_file(file: &str) -> bool {
 }
 
 impl Peers {
-    /// `spec` is `name=host:port` pairs, separated by spaces, commas or
-    /// newlines; `host:port` is the airshell forward to that peer's harmonia.
+    /// `spec` is `name=ip:port|ip:port…` entries, separated by spaces, commas
+    /// or newlines. Each `ip:port` reaches that peer's harmonia (the cable, an
+    /// airshell forward), in the order they're asked.
     pub(crate) fn parse(spec: &str, timeout: Duration, backoff: Duration) -> Result<Self, String> {
         let mut peers = BTreeMap::new();
         for entry in spec.split([' ', ',', '\n']).filter(|e| !e.is_empty()) {
-            let (name, addr) = entry
+            let refused = || format!("NIXCACHE_PEERS: {entry:?} is not name=ip:port|ip:port…");
+            let (name, addrs) = entry
                 .split_once('=')
-                .filter(|(name, addr)| {
-                    valid_name(name) && addr.parse::<std::net::SocketAddr>().is_ok()
+                .filter(|(name, _)| valid_name(name))
+                .ok_or_else(refused)?;
+            let paths = addrs
+                .split('|')
+                .map(|addr| {
+                    addr.parse::<std::net::SocketAddr>()
+                        .map(|addr| Link {
+                            base: format!("http://{addr}"),
+                            down_until: Mutex::new(None),
+                        })
+                        .map_err(|_| refused())
                 })
-                .ok_or_else(|| format!("NIXCACHE_PEERS: {entry:?} is not name=ip:port"))?;
-            let peer = Peer {
-                base: format!("http://{addr}"),
-                down_until: Mutex::new(None),
-            };
+                .collect::<Result<Vec<_>, _>>()?;
+            let peer = Peer { paths };
             if peers.insert(name.to_owned(), peer).is_some() {
                 return Err(format!("NIXCACHE_PEERS: {name:?} is listed twice"));
             }
@@ -116,11 +133,17 @@ impl Peers {
             .peers
             .iter()
             .map(|(name, peer)| {
-                json!({
-                    "name": name,
-                    "upstream": peer.base,
-                    "skipped_for_secs": peer.down_for().map(|d| d.as_secs()),
-                })
+                let paths: Vec<_> = peer
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        json!({
+                            "upstream": path.base,
+                            "skipped_for_secs": path.down_for().map(|d| d.as_secs()),
+                        })
+                    })
+                    .collect();
+                json!({ "name": name, "paths": paths })
             })
             .collect();
         json!({
@@ -130,15 +153,29 @@ impl Peers {
         })
     }
 
-    fn mark_down(&self, name: &str, peer: &Peer, error: &str) {
-        if peer.mark_down(self.backoff) {
+    fn mark_down(&self, name: &str, path: &Link, error: &str) {
+        if path.mark_down(self.backoff) {
             warn!(
                 peer = name,
+                upstream = path.base,
                 error,
                 backoff_secs = self.backoff.as_secs(),
-                "peer unreachable, skipping it"
+                "peer path unreachable, skipping it"
             );
         }
+    }
+
+    /// The peer's paths that aren't being skipped, in order.
+    fn live_paths<'a>(&self, name: &str, peer: &'a Peer) -> Vec<&'a Link> {
+        let live: Vec<_> = peer
+            .paths
+            .iter()
+            .filter(|p| p.down_for().is_none())
+            .collect();
+        if live.is_empty() {
+            debug!(peer = name, "every path skipped");
+        }
+        live
     }
 
     /// `nix-cache-info` or `<hash>.narinfo`. Anything that isn't a narinfo
@@ -157,42 +194,40 @@ impl Peers {
         if !file.ends_with(".narinfo") || !valid_file(file) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        if let Some(left) = peer.down_for() {
-            debug!(
-                peer = name,
-                file,
-                skipped_for_secs = left.as_secs(),
-                "peer skipped"
-            );
-            return StatusCode::NOT_FOUND.into_response();
-        }
-
-        let url = format!("{}/{file}", peer.base);
-        let resp = self.client.get(&url).timeout(self.timeout).send().await;
-        let error = match resp {
-            Ok(resp) if resp.status() == StatusCode::OK => match resp.bytes().await {
-                Ok(body) => {
-                    peer.mark_up();
-                    debug!(peer = name, file, "narinfo hit");
-                    return ([(header::CONTENT_TYPE, "text/x-nix-narinfo")], body).into_response();
+        // A 404 from a reachable path is the answer: every path reaches the
+        // same store. Only an error moves on to the next path.
+        for path in self.live_paths(name, peer) {
+            let url = format!("{}/{file}", path.base);
+            let resp = self.client.get(&url).timeout(self.timeout).send().await;
+            let error = match resp {
+                Ok(resp) if resp.status() == StatusCode::OK => match resp.bytes().await {
+                    Ok(body) => {
+                        path.mark_up();
+                        debug!(peer = name, upstream = path.base, file, "narinfo hit");
+                        return ([(header::CONTENT_TYPE, "text/x-nix-narinfo")], body)
+                            .into_response();
+                    }
+                    Err(e) => e.to_string(),
+                },
+                Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+                    path.mark_up();
+                    debug!(peer = name, upstream = path.base, file, "narinfo miss");
+                    return StatusCode::NOT_FOUND.into_response();
                 }
+                Ok(resp) => format!("status {}", resp.status()),
                 Err(e) => e.to_string(),
-            },
-            Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
-                peer.mark_up();
-                debug!(peer = name, file, "narinfo miss");
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            Ok(resp) => format!("status {}", resp.status()),
-            Err(e) => e.to_string(),
-        };
-        self.mark_down(name, peer, &error);
+            };
+            self.mark_down(name, path, &error);
+        }
         StatusCode::NOT_FOUND.into_response()
     }
 
     /// A NAR, streamed as the peer sends it. Only asked for after a narinfo
-    /// from that peer, so no overall timeout: a NAR can be large. A failure is
-    /// a 502, which Nix treats as transient.
+    /// from that peer, so no overall timeout: a NAR can be large. A path that
+    /// fails before the first byte is skipped and the next one asked; when none
+    /// serves it the answer is a 404. A 502 would make Nix retry this cache
+    /// (`download-attempts`, with backoff) before trying the next one or
+    /// building; a 404 sends it on at once.
     pub(crate) async fn nar(
         &self,
         name: &str,
@@ -206,33 +241,40 @@ impl Peers {
         if !valid_file(file) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let mut url = format!("{}/nar/{file}", peer.base);
-        if let Some(query) = query {
-            url.push('?');
-            url.push_str(query);
+        let mut served = None;
+        for path in self.live_paths(name, peer) {
+            let mut url = format!("{}/nar/{file}", path.base);
+            if let Some(query) = query {
+                url.push('?');
+                url.push_str(query);
+            }
+            let mut req = self.client.get(&url);
+            // The peer compresses when asked; the bytes are passed on untouched.
+            if let Some(accept) = headers.get(header::ACCEPT_ENCODING) {
+                req = req.header(header::ACCEPT_ENCODING, accept);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status() == StatusCode::OK => {
+                    served = Some((path, resp));
+                    break;
+                }
+                Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Ok(resp) => {
+                    warn!(peer = name, upstream = path.base, file, status = %resp.status(), "nar fetch failed");
+                }
+                Err(e) => self.mark_down(name, path, &e.to_string()),
+            }
         }
-        let mut req = self.client.get(&url);
-        // The peer compresses when asked; the bytes are passed on untouched.
-        if let Some(accept) = headers.get(header::ACCEPT_ENCODING) {
-            req = req.header(header::ACCEPT_ENCODING, accept);
-        }
-        let resp = match req.send().await {
-            Ok(resp) if resp.status() == StatusCode::OK => resp,
-            Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            Ok(resp) => {
-                warn!(peer = name, file, status = %resp.status(), "nar fetch failed");
-                return StatusCode::BAD_GATEWAY.into_response();
-            }
-            Err(e) => {
-                self.mark_down(name, peer, &e.to_string());
-                return StatusCode::BAD_GATEWAY.into_response();
-            }
+        let Some((path, resp)) = served else {
+            warn!(peer = name, file, "no path served the nar");
+            return StatusCode::NOT_FOUND.into_response();
         };
 
         info!(
             peer = name,
+            upstream = path.base,
             file,
             bytes = resp.content_length(),
             "serving nar"
@@ -277,13 +319,26 @@ mod tests {
         let d = Duration::from_secs(1);
         let peers = parse("caladan=127.0.0.1:37522, imperium=127.0.0.1:37523\n", d, d).unwrap();
         assert_eq!(peers.names().collect::<Vec<_>>(), ["caladan", "imperium"]);
-        assert_eq!(peers.peers["caladan"].base, "http://127.0.0.1:37522");
+        assert_eq!(
+            peers.peers["caladan"].paths[0].base,
+            "http://127.0.0.1:37522"
+        );
+        let both = parse("arrakis=10.77.0.4:37520|127.0.0.1:37521", d, d).unwrap();
+        let bases: Vec<_> = both.peers["arrakis"]
+            .paths
+            .iter()
+            .map(|p| p.base.as_str())
+            .collect();
+        assert_eq!(bases, ["http://10.77.0.4:37520", "http://127.0.0.1:37521"]);
         assert!(parse("", d, d).unwrap().peers.is_empty());
         for bad in [
             "caladan",
             "caladan=nowhere",
             "Caladan=127.0.0.1:1",
             "a=127.0.0.1:1 a=127.0.0.1:2",
+            "a=127.0.0.1:1|",
+            "a=127.0.0.1:1|nowhere",
+            "a=",
         ] {
             assert!(parse(bad, d, d).is_err(), "{bad:?} should be refused");
         }
@@ -387,7 +442,7 @@ mod tests {
         assert_eq!(nar.headers()[header::CONTENT_ENCODING], "zstd");
         assert_eq!(body(nar).await, "abc.nar hash=xyz zstd");
         // A miss doesn't mean the peer is gone.
-        assert!(peers.peers["caladan"].down_for().is_none());
+        assert!(peers.peers["caladan"].paths[0].down_for().is_none());
     }
 
     #[tokio::test]
@@ -404,7 +459,7 @@ mod tests {
         assert_eq!(peers.file("imperium", "have.narinfo").await.status(), 404);
         let first = started.elapsed();
         assert!(first < Duration::from_secs(2), "waited {first:?}");
-        assert!(peers.peers["imperium"].down_for().is_some());
+        assert!(peers.peers["imperium"].paths[0].down_for().is_some());
 
         let started = Instant::now();
         for _ in 0..20 {
@@ -433,10 +488,86 @@ mod tests {
         let d = Duration::from_millis(200);
         let peers = parse(&format!("caladan={addr}"), d, Duration::from_secs(60)).unwrap();
         assert_eq!(peers.file("caladan", "have.narinfo").await.status(), 404);
-        assert!(peers.peers["caladan"].down_for().is_some());
+        assert!(peers.peers["caladan"].paths[0].down_for().is_some());
+        // Not a 502: Nix would retry this cache before moving on.
         let nar = peers
             .nar("caladan", "abc.nar", None, &HeaderMap::new())
             .await;
-        assert_eq!(nar.status(), 502);
+        assert_eq!(nar.status(), 404);
+    }
+
+    fn dead_port() -> std::net::SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dead_path_falls_through_to_the_next_in_the_same_request() {
+        let (live, hits) = fake_peer(false).await;
+        let dead = dead_port();
+        let peers = parse(
+            &format!("arrakis={dead}|{live}"),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        let hit = peers.file("arrakis", "have.narinfo").await;
+        assert_eq!(hit.status(), 200, "served by the second path");
+        assert_eq!(body(hit).await, "StorePath: /nix/store/have-x\n");
+        let arrakis = &peers.peers["arrakis"];
+        assert!(
+            arrakis.paths[0].down_for().is_some(),
+            "the dead path is skipped"
+        );
+        assert!(arrakis.paths[1].down_for().is_none());
+
+        let nar = peers
+            .nar("arrakis", "abc.nar", None, &HeaderMap::new())
+            .await;
+        assert_eq!(nar.status(), 200);
+        assert_eq!(body(nar).await, "abc.nar  -");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "narinfos only; nars are counted apart"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_nar_falls_through_before_the_first_byte() {
+        let (live, _) = fake_peer(false).await;
+        let dead = dead_port();
+        // A long backoff isn't set yet for the dead path: the nar finds it dead
+        // itself, skips it, and is served by the next one.
+        let peers = parse(
+            &format!("arrakis={dead}|{live}"),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let nar = peers
+            .nar("arrakis", "abc.nar", Some("hash=h"), &HeaderMap::new())
+            .await;
+        assert_eq!(nar.status(), 200);
+        assert_eq!(body(nar).await, "abc.nar hash=h -");
+        assert!(peers.peers["arrakis"].paths[0].down_for().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_miss_on_a_live_path_is_the_answer() {
+        let (first, first_hits) = fake_peer(false).await;
+        let (second, second_hits) = fake_peer(false).await;
+        let d = Duration::from_secs(2);
+        let peers = parse(&format!("arrakis={first}|{second}"), d, d).unwrap();
+        assert_eq!(peers.file("arrakis", "missing.narinfo").await.status(), 404);
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            second_hits.load(Ordering::SeqCst),
+            0,
+            "same store: no second ask"
+        );
     }
 }
