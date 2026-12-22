@@ -9,7 +9,7 @@
     self,
     nixpkgs,
   }: let
-    systems = ["aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux"];
+    systems = ["aarch64-darwin" "aarch64-linux" "x86_64-linux"];
     forAllSystems = nixpkgs.lib.genAttrs systems;
   in {
     # The nixcache-oci proxy: bridges Nix's binary-cache protocol to GHCR-hosted
@@ -25,6 +25,9 @@
           root = ./proxy;
           fileset = pkgs.lib.fileset.unions [./proxy/Cargo.toml ./proxy/Cargo.lock ./proxy/src];
         };
+        preCheck = ''
+          export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        '';
         cargoLock = {
           lockFile = ./proxy/Cargo.lock;
           # Hash of the pinned `telemetry` rev. Update it whenever the rev in
